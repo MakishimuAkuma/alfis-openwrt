@@ -1,0 +1,782 @@
+name: Build Alfis OpenWrt 25.12 APKs
+
+on:
+  schedule:
+    - cron: "0 0 */2 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: alfis-openwrt-release
+  cancel-in-progress: false
+
+env:
+  OPENWRT_VERSION: "25.12.6"
+  FEED_BRANCH: gh-pages
+  FEED_ROOT: "25.12"
+
+jobs:
+  check:
+    name: Check Alfis stable release
+    runs-on: [self-hosted, Linux, X64]
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      tag: ${{ steps.check.outputs.tag }}
+      version: ${{ steps.check.outputs.version }}
+      hash: ${{ steps.check.outputs.hash }}
+
+    steps:
+      - name: Mask system paths
+        shell: bash
+        run: |
+          echo "::add-mask::$HOME"
+          echo "::add-mask::$GITHUB_WORKSPACE"
+          echo "::add-mask::$RUNNER_TEMP"
+          echo "::add-mask::$(pwd)"
+
+      - name: Checkout package feed
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+
+      - name: Check prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          for cmd in docker curl jq git openssl sha256sum sed awk sort head mktemp; do
+            command -v "$cmd"
+          done
+          docker info >/dev/null
+
+      - name: Check latest stable Alfis release
+        id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+
+          UPSTREAM_API="https://api.github.com/repos/Revertron/Alfis/releases/latest"
+          RELEASE_JSON="$(curl -fsSL --retry 5 --retry-delay 2 \
+            -H 'Accept: application/vnd.github+json' \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H 'X-GitHub-Api-Version: 2022-11-28' \
+            "$UPSTREAM_API")"
+
+          TAG="$(jq -er '.tag_name' <<< "$RELEASE_JSON")"
+          VERSION="${TAG#v}"
+
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Unexpected Alfis release tag: $TAG"
+            exit 1
+          fi
+
+          CURRENT="$(sed -n 's/^PKG_VERSION:=//p' alfis/Makefile | head -n 1)"
+          if [ -z "$CURRENT" ]; then
+            echo "::error::PKG_VERSION is missing from alfis/Makefile"
+            exit 1
+          fi
+
+          RELEASE_API="https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest"
+          RELEASE_TMP="$(mktemp)"
+          trap 'rm -f "$RELEASE_TMP"' EXIT
+
+          RELEASE_STATUS="$(curl -sS --retry 5 --retry-delay 2 \
+            -o "$RELEASE_TMP" -w '%{http_code}' \
+            -H 'Accept: application/vnd.github+json' \
+            -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H 'X-GitHub-Api-Version: 2022-11-28' \
+            "$RELEASE_API")"
+
+          CURRENT_TAG=""
+          if [ "$RELEASE_STATUS" = "200" ]; then
+            CURRENT_TAG="$(jq -r '.tag_name // ""' "$RELEASE_TMP")"
+            CURRENT_TAG="${CURRENT_TAG#v}"
+            if [ -n "$CURRENT_TAG" ] &&
+               ! [[ "$CURRENT_TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+              echo "::error::Unexpected latest package release tag: $CURRENT_TAG"
+              exit 1
+            fi
+          elif [ "$RELEASE_STATUS" = "404" ]; then
+            echo "No published Alfis package release found; this will be the initial release."
+          else
+            echo "::error::GitHub Releases API returned HTTP $RELEASE_STATUS"
+            cat "$RELEASE_TMP"
+            exit 1
+          fi
+
+          echo "Latest upstream Alfis tag: $TAG"
+          echo "Latest package release:    ${CURRENT_TAG:-<none>}"
+          echo "Package Makefile version:  $CURRENT"
+
+          BUILD=true
+
+          if [ -n "$CURRENT_TAG" ] &&
+             [ "$(printf '%s\n' "$CURRENT_TAG" "$VERSION" | sort -V | tail -n 1)" = "$CURRENT_TAG" ]; then
+            echo "Latest package release ($CURRENT_TAG) is equal to or newer than upstream ($VERSION)."
+            BUILD=false
+          fi
+
+          if [[ "$CURRENT" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] &&
+             [ "$(printf '%s\n' "$CURRENT" "$VERSION" | sort -V | tail -n 1)" = "$CURRENT" ] &&
+             [ "$CURRENT" != "$VERSION" ]; then
+            echo "Makefile version ($CURRENT) is newer than upstream ($VERSION); refusing downgrade."
+            BUILD=false
+          fi
+
+          HASH=""
+          if [ "$BUILD" = true ]; then
+            SOURCE_URL="https://github.com/Revertron/Alfis/archive/refs/tags/${TAG}.tar.gz"
+            TMP="$(mktemp)"
+            trap 'rm -f "$TMP" "$RELEASE_TMP"' EXIT
+
+            echo "Downloading Alfis source: $SOURCE_URL"
+            curl -fL --retry 5 --retry-delay 2 "$SOURCE_URL" -o "$TMP"
+            HASH="$(sha256sum "$TMP" | awk '{print $1}')"
+
+            if ! [[ "$HASH" =~ ^[0-9a-f]{64}$ ]]; then
+              echo "::error::Could not calculate a valid source SHA256."
+              exit 1
+            fi
+            echo "Source SHA256: $HASH"
+          fi
+
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "hash=$HASH"
+            echo "build=$BUILD"
+          } >> "$GITHUB_OUTPUT"
+
+  update-makefile:
+    name: Update Alfis Makefile
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: [self-hosted, Linux, X64]
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+
+    steps:
+      - name: Mask system paths
+        shell: bash
+        run: |
+          echo "::add-mask::$HOME"
+          echo "::add-mask::$GITHUB_WORKSPACE"
+          echo "::add-mask::$RUNNER_TEMP"
+          echo "::add-mask::$(pwd)"
+
+      - name: Checkout package feed
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+
+      - name: Update Alfis package version and source hash
+        shell: bash
+        env:
+          ALFIS_VERSION: ${{ needs.check.outputs.version }}
+          ALFIS_HASH: ${{ needs.check.outputs.hash }}
+        run: |
+          set -euo pipefail
+
+          test -n "$ALFIS_VERSION"
+          test -n "$ALFIS_HASH"
+
+          grep -q '^PKG_VERSION:=' alfis/Makefile
+          grep -q '^PKG_SOURCE:=' alfis/Makefile
+          grep -q '^PKG_SOURCE_SUBDIR:=' alfis/Makefile
+          grep -q '^PKG_BUILD_DIR:=' alfis/Makefile
+          grep -q '^PKG_HASH:=' alfis/Makefile
+
+          sed -i -E "s/^PKG_VERSION:=.*/PKG_VERSION:=${ALFIS_VERSION}/" alfis/Makefile
+          sed -i -E "s#^PKG_SOURCE:=.*#PKG_SOURCE:=v${ALFIS_VERSION}.tar.gz#" alfis/Makefile
+          sed -i -E "s#^PKG_SOURCE_SUBDIR:=.*#PKG_SOURCE_SUBDIR:=Alfis-${ALFIS_VERSION}#" alfis/Makefile
+          sed -i -E 's#^PKG_BUILD_DIR:=.*#PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_SOURCE_SUBDIR)#' alfis/Makefile
+          sed -i -E "s/^PKG_HASH:=.*/PKG_HASH:=${ALFIS_HASH}/" alfis/Makefile
+
+          grep -Fqx "PKG_VERSION:=${ALFIS_VERSION}" alfis/Makefile
+          grep -Fqx "PKG_SOURCE:=v${ALFIS_VERSION}.tar.gz" alfis/Makefile
+          grep -Fqx "PKG_SOURCE_SUBDIR:=Alfis-${ALFIS_VERSION}" alfis/Makefile
+          grep -Fqx 'PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_SOURCE_SUBDIR)' alfis/Makefile
+          grep -Fqx "PKG_HASH:=${ALFIS_HASH}" alfis/Makefile
+
+          git diff --check
+          git diff -- alfis/Makefile
+
+      - name: Validate Alfis Makefile
+        shell: bash
+        env:
+          ALFIS_VERSION: ${{ needs.check.outputs.version }}
+          ALFIS_HASH: ${{ needs.check.outputs.hash }}
+        run: |
+          set -euo pipefail
+
+          test -f alfis/Makefile
+          grep -Fqx 'PKG_NAME:=alfis' alfis/Makefile
+          grep -Fqx "PKG_VERSION:=${ALFIS_VERSION}" alfis/Makefile
+          grep -Fqx "PKG_SOURCE:=v${ALFIS_VERSION}.tar.gz" alfis/Makefile
+          grep -Fqx "PKG_SOURCE_SUBDIR:=Alfis-${ALFIS_VERSION}" alfis/Makefile
+          grep -Fqx 'PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_SOURCE_SUBDIR)' alfis/Makefile
+          grep -Fqx "PKG_HASH:=${ALFIS_HASH}" alfis/Makefile
+          grep -Eq '^PKG_RELEASE:=[^[:space:]]+$' alfis/Makefile
+
+          echo "Alfis Makefile validation passed."
+
+      - name: Commit updated Makefile
+        id: commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          ALFIS_VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if ! git diff --quiet -- alfis/Makefile; then
+            git add alfis/Makefile
+            git commit -m "Update Alfis to ${ALFIS_VERSION}"
+
+            git push \
+              "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+              "HEAD:${DEFAULT_BRANCH}"
+          else
+            echo "Alfis Makefile already has the requested version and hash."
+          fi
+
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  discover:
+    name: Discover OpenWrt 25.12.6 architectures
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: [self-hosted, Linux, X64]
+    outputs:
+      matrix: ${{ steps.discover.outputs.matrix }}
+      count: ${{ steps.discover.outputs.count }}
+
+    steps:
+      - name: Mask system paths
+        shell: bash
+        run: |
+          echo "::add-mask::$HOME"
+          echo "::add-mask::$GITHUB_WORKSPACE"
+          echo "::add-mask::$RUNNER_TEMP"
+          echo "::add-mask::$(pwd)"
+
+      - name: Discover supported package architectures
+        id: discover
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BASE="https://downloads.openwrt.org/releases/${OPENWRT_VERSION}/packages"
+
+          CANDIDATES=(
+            arm_cortex-a5_vfpv4
+            arm_cortex-a7
+            arm_cortex-a7_neon-vfpv4
+            arm_cortex-a8_vfpv3
+            arm_cortex-a9
+            arm_cortex-a9_vfpv3-d16
+            arm_cortex-a9_neon
+            arm_cortex-a15_neon-vfpv4
+            aarch64_cortex-a53
+            aarch64_cortex-a72
+            aarch64_cortex-a76
+            aarch64_generic
+            rockchip-armv8
+            mips_24kc
+            mips_4kec
+            mips_mips32
+            mipsel_24kc
+            mipsel_24kc_24kf
+            mipsel_74kc
+            mipsel_mips32
+            mips64_octeonplus
+            riscv64_generic
+            loongarch64_generic
+            i386_pentium4
+            x86_64
+          )
+
+          ARCHS=()
+          for ARCH in "${CANDIDATES[@]}"; do
+            if curl -fsSL --head --max-time 20 "$BASE/$ARCH/" >/dev/null 2>&1; then
+              ARCHS+=("$ARCH")
+              echo "Available: $ARCH"
+            else
+              echo "Skipping unavailable OpenWrt package architecture: $ARCH"
+            fi
+          done
+
+          if [ "${#ARCHS[@]}" -eq 0 ]; then
+            echo "::error::No OpenWrt architectures found for ${OPENWRT_VERSION}."
+            exit 1
+          fi
+
+          JSON="$(printf '%s\n' "${ARCHS[@]}" |
+            jq -Rsc '{arch: split("\n") | map(select(length > 0))}')"
+
+          echo "$JSON" | jq .
+          echo "matrix=$JSON" >> "$GITHUB_OUTPUT"
+          echo "count=${#ARCHS[@]}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build Alfis (${{ matrix.arch }})
+    needs: [check, discover, update-makefile]
+    if: needs.check.outputs.build == 'true'
+    runs-on: [self-hosted, Linux, X64]
+
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJSON(needs.discover.outputs.matrix).arch }}
+
+    steps:
+      - name: Mask system paths
+        shell: bash
+        run: |
+          echo "::add-mask::$HOME"
+          echo "::add-mask::$GITHUB_WORKSPACE"
+          echo "::add-mask::$RUNNER_TEMP"
+          echo "::add-mask::$(pwd)"
+
+      - name: Checkout updated package feed
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.update-makefile.outputs.sha }}
+          fetch-depth: 1
+
+      - name: Set build parallelism
+        shell: bash
+        run: |
+          set -euo pipefail
+          CPUS="$(nproc)"
+          echo "Runner CPUs: ${CPUS}"
+          echo "MAKEFLAGS=-j${CPUS}" >> "$GITHUB_ENV"
+          echo "CONFIG_BUILD_NCPUS=${CPUS}" >> "$GITHUB_ENV"
+
+      - name: Verify Alfis package
+        shell: bash
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          test -f alfis/Makefile
+          test -f alfis/files/alfis.init
+          test -f alfis/files/alfis.config
+          test -f alfis/root/www/luci-static/resources/view/alfis/alfis.js
+          grep -Fqx "PKG_VERSION:=${VERSION}" alfis/Makefile
+          echo "Building Alfis ${VERSION} for SDK selector ${{ matrix.arch }}"
+
+      - name: Prepare SDK directories
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/artifacts" "$GITHUB_WORKSPACE/feed"
+          chmod -R 0777 "$GITHUB_WORKSPACE/artifacts" "$GITHUB_WORKSPACE/feed"
+
+      - name: Build OpenWrt Alfis package
+        uses: openwrt/gh-action-sdk@main
+        env:
+          ARCH: ${{ matrix.arch }}-${{ env.OPENWRT_VERSION }}
+          FEEDNAME: action
+          PACKAGES: alfis
+          INDEX: 1
+          PRIVATE_KEY: ${{ secrets.APK_SIGNING_KEY }}
+          ARTIFACTS_DIR: ${{ github.workspace }}/artifacts
+          FEED_DIR: ${{ github.workspace }}/feed
+          NO_REFRESH_CHECK: 1
+          NO_SHFMT_CHECK: 1
+          BUILD_LOG: 1
+          V: s
+
+      - name: Collect Alfis APK, signed index and public key
+        shell: bash
+        env:
+          ARCH_SELECTOR: ${{ matrix.arch }}
+          VERSION: ${{ needs.check.outputs.version }}
+          APK_SIGNING_KEY: ${{ secrets.APK_SIGNING_KEY }}
+        run: |
+          set -Eeuo pipefail
+
+          if [ -z "${APK_SIGNING_KEY:-}" ]; then
+            echo "::error::Repository secret APK_SIGNING_KEY is empty or missing."
+            exit 1
+          fi
+
+          roots=()
+          for dir in artifacts feed bin; do
+            [ ! -d "$dir" ] || roots+=("$dir")
+          done
+          if [ "${#roots[@]}" -eq 0 ]; then
+            echo "::error::SDK output directories were not created."
+            exit 1
+          fi
+
+          mapfile -t apk_candidates < <(
+            find "${roots[@]}" -type f -name 'alfis-*.apk' -print | sort -u
+          )
+
+          if [ "${#apk_candidates[@]}" -eq 0 ]; then
+            echo "::error::Alfis APK was not found."
+            find "${roots[@]}" -type f -name '*.apk' -print | sort || true
+            exit 1
+          fi
+
+          package_arch=""
+          selected_apk=""
+          selected_hash=""
+
+          for candidate in "${apk_candidates[@]}"; do
+            candidate_arch="$(awk -F/ '{
+              for (i = 1; i < NF; i++) {
+                if ($i == "packages") {
+                  print $(i + 1)
+                  exit
+                }
+              }
+            }' <<< "$candidate")"
+
+            if [ -z "$candidate_arch" ]; then
+              echo "::error::Cannot determine package architecture from APK path: $candidate"
+              exit 1
+            fi
+
+            if [ -z "$package_arch" ]; then
+              package_arch="$candidate_arch"
+            elif [ "$candidate_arch" != "$package_arch" ]; then
+              echo "::error::SDK selector ${ARCH_SELECTOR} produced Alfis APKs for multiple package architectures."
+              printf '%s\n' "${apk_candidates[@]}"
+              exit 1
+            fi
+
+            candidate_hash="$(sha256sum "$candidate" | awk '{print $1}')"
+            if [ -z "$selected_apk" ]; then
+              selected_apk="$candidate"
+              selected_hash="$candidate_hash"
+            elif [ "$candidate_hash" != "$selected_hash" ]; then
+              echo "::error::Multiple different Alfis APK files were found."
+              echo "First:  $selected_apk ($selected_hash)"
+              echo "Other:  $candidate ($candidate_hash)"
+              exit 1
+            fi
+          done
+
+          mapfile -t index_candidates < <(
+            find "${roots[@]}" -type f -name 'packages.adb' -print | sort -u
+          )
+
+          selected_index=""
+          selected_index_hash=""
+          for candidate in "${index_candidates[@]}"; do
+            candidate_arch="$(awk -F/ '{
+              for (i = 1; i < NF; i++) {
+                if ($i == "packages") {
+                  print $(i + 1)
+                  exit
+                }
+              }
+            }' <<< "$candidate")"
+
+            [ "$candidate_arch" = "$package_arch" ] || continue
+            candidate_hash="$(sha256sum "$candidate" | awk '{print $1}')"
+
+            if [ -z "$selected_index" ]; then
+              selected_index="$candidate"
+              selected_index_hash="$candidate_hash"
+            elif [ "$candidate_hash" != "$selected_index_hash" ]; then
+              echo "::error::Different packages.adb files found for package architecture ${package_arch}."
+              echo "First: $selected_index ($selected_index_hash)"
+              echo "Other: $candidate ($candidate_hash)"
+              exit 1
+            fi
+          done
+
+          if [ -z "$selected_index" ]; then
+            echo "::error::packages.adb not found for actual package architecture ${package_arch}."
+            find "${roots[@]}" -type f -name 'packages.adb' -print | sort || true
+            exit 1
+          fi
+
+          mkdir -p publish/apk "publish/feed/${package_arch}" publish/meta
+
+          cp "$selected_apk" "publish/feed/${package_arch}/"
+          cp "$selected_index" "publish/feed/${package_arch}/packages.adb"
+
+          printf '%s\n' "$APK_SIGNING_KEY" > "$RUNNER_TEMP/alfis-signing-key.pem"
+          chmod 600 "$RUNNER_TEMP/alfis-signing-key.pem"
+          openssl pkey \
+            -in "$RUNNER_TEMP/alfis-signing-key.pem" \
+            -pubout \
+            -out "publish/feed/${package_arch}/alfis-feed.pub.pem"
+          rm -f "$RUNNER_TEMP/alfis-signing-key.pem"
+          chmod 644 "publish/feed/${package_arch}/alfis-feed.pub.pem"
+
+          cp "$selected_apk" "publish/apk/alfis-${VERSION}-${ARCH_SELECTOR}.apk"
+          printf '%s\n' "$package_arch" > publish/meta/package-arch.txt
+
+          test -s "publish/feed/${package_arch}/packages.adb"
+          test -s "publish/feed/${package_arch}/alfis-feed.pub.pem"
+          test -s "publish/apk/alfis-${VERSION}-${ARCH_SELECTOR}.apk"
+
+          echo "SDK selector: ${ARCH_SELECTOR}"
+          echo "Actual package architecture: ${package_arch}"
+          echo "APK: ${selected_apk}"
+          echo "Index: ${selected_index}"
+          find publish -type f -print | sort
+
+      - name: Upload Alfis artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: alfis-${{ matrix.arch }}
+          path: publish/
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish Alfis release and feed
+    needs: [check, discover, build]
+    if: needs.check.outputs.build == 'true'
+    runs-on: [self-hosted, Linux, X64]
+
+    steps:
+      - name: Mask system paths
+        shell: bash
+        run: |
+          echo "::add-mask::$HOME"
+          echo "::add-mask::$GITHUB_WORKSPACE"
+          echo "::add-mask::$RUNNER_TEMP"
+          echo "::add-mask::$(pwd)"
+
+      - name: Download Alfis artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: alfis-*
+          path: release-artifacts
+          merge-multiple: false
+
+      - name: Verify artifacts and merge package architectures
+        shell: bash
+        env:
+          EXPECTED: ${{ needs.discover.outputs.count }}
+          ARCH_MATRIX: ${{ needs.discover.outputs.matrix }}
+        run: |
+          set -Eeuo pipefail
+
+          mkdir -p release-feed/apk release-feed/feed
+
+          mapfile -t downloaded_apks < <(
+            find release-artifacts -type f -path '*/apk/*.apk' -print | sort
+          )
+
+          if [ "${#downloaded_apks[@]}" -ne "$EXPECTED" ]; then
+            echo "::error::Expected ${EXPECTED} release APKs, found ${#downloaded_apks[@]}."
+            find release-artifacts -type f -print | sort
+            exit 1
+          fi
+
+          declare -A seen_apk=()
+          declare -A seen_index=()
+          declare -A seen_key=()
+
+          while IFS= read -r selector; do
+            [ -n "$selector" ] || continue
+
+            artifact_dir="release-artifacts/alfis-${selector}"
+            meta_file="${artifact_dir}/meta/package-arch.txt"
+            test -s "$meta_file" || {
+              echo "::error::Missing package architecture metadata for selector ${selector}."
+              exit 1
+            }
+
+            package_arch="$(cat "$meta_file")"
+            if [[ ! "$package_arch" =~ ^[A-Za-z0-9_.+-]+$ ]]; then
+              echo "::error::Invalid package architecture '${package_arch}' for selector ${selector}."
+              exit 1
+            fi
+
+            mapfile -t selector_apks < <(
+              find "${artifact_dir}/apk" -maxdepth 1 -type f -name '*.apk' -print | sort
+            )
+            if [ "${#selector_apks[@]}" -ne 1 ]; then
+              echo "::error::Expected one release APK for ${selector}, found ${#selector_apks[@]}."
+              exit 1
+            fi
+
+            feed_dir="${artifact_dir}/feed/${package_arch}"
+            test -s "${feed_dir}/packages.adb" || {
+              echo "::error::Missing packages.adb for ${selector} (${package_arch})."
+              exit 1
+            }
+            test -s "${feed_dir}/alfis-feed.pub.pem" || {
+              echo "::error::Missing public feed key for ${selector} (${package_arch})."
+              exit 1
+            }
+
+            mapfile -t feed_apks < <(
+              find "$feed_dir" -maxdepth 1 -type f -name 'alfis-*.apk' -print | sort
+            )
+            if [ "${#feed_apks[@]}" -ne 1 ]; then
+              echo "::error::Expected one feed APK for ${selector}, found ${#feed_apks[@]}."
+              exit 1
+            fi
+
+            cp "${selector_apks[0]}" "release-feed/apk/alfis-${selector}.apk"
+
+            apk_hash="$(sha256sum "${feed_apks[0]}" | awk '{print $1}')"
+            index_hash="$(sha256sum "${feed_dir}/packages.adb" | awk '{print $1}')"
+            key_hash="$(sha256sum "${feed_dir}/alfis-feed.pub.pem" | awk '{print $1}')"
+
+            if [ -z "${seen_apk[$package_arch]+x}" ]; then
+              mkdir -p "release-feed/feed/${package_arch}"
+              cp "${feed_apks[0]}" "release-feed/feed/${package_arch}/"
+              cp "${feed_dir}/packages.adb" "release-feed/feed/${package_arch}/"
+              cp "${feed_dir}/alfis-feed.pub.pem" "release-feed/feed/${package_arch}/"
+              seen_apk[$package_arch]="$apk_hash"
+              seen_index[$package_arch]="$index_hash"
+              seen_key[$package_arch]="$key_hash"
+              echo "Added feed architecture: ${package_arch} (selector ${selector})"
+            else
+              if [ "$apk_hash" != "${seen_apk[$package_arch]}" ]; then
+                echo "::error::Selectors mapped to ${package_arch} produced different Alfis APKs."
+                exit 1
+              fi
+              if [ "$index_hash" != "${seen_index[$package_arch]}" ]; then
+                echo "::error::Selectors mapped to ${package_arch} produced different signed packages.adb indexes."
+                exit 1
+              fi
+              if [ "$key_hash" != "${seen_key[$package_arch]}" ]; then
+                echo "::error::Different public signing keys were generated for ${package_arch}."
+                exit 1
+              fi
+              echo "Verified duplicate package architecture: ${package_arch} (${selector})"
+            fi
+          done < <(jq -r '.arch[]' <<< "$ARCH_MATRIX")
+
+          if [ "${#seen_apk[@]}" -eq 0 ]; then
+            echo "::error::No package architectures were collected."
+            exit 1
+          fi
+
+          first_arch="${!seen_key[@]}"
+          cp "release-feed/feed/${first_arch}/alfis-feed.pub.pem" \
+            release-feed/apk/alfis-feed.pub.pem
+
+          APK_COUNT="$(find release-feed/apk -maxdepth 1 -type f -name '*.apk' | wc -l | tr -d ' ')"
+          test "$APK_COUNT" -eq "$EXPECTED"
+
+          echo "SDK selectors: ${EXPECTED}"
+          echo "Release APKs: ${APK_COUNT}"
+          echo "Unique package architectures: ${#seen_apk[@]}"
+          find release-feed -type f -print | sort
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ needs.check.outputs.tag }}
+          name: Alfis ${{ needs.check.outputs.tag }} (OpenWrt 25.12)
+          generate_release_notes: true
+          files: |
+            release-feed/apk/*.apk
+            release-feed/apk/alfis-feed.pub.pem
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Publish OpenWrt APK feed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          work="$(mktemp -d)"
+          trap 'rm -rf "$work"' EXIT
+
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+
+          if git ls-remote --exit-code --heads "$remote" "$FEED_BRANCH" >/dev/null 2>&1; then
+            git clone --depth 1 --branch "$FEED_BRANCH" "$remote" "$work/repo"
+          else
+            mkdir -p "$work/repo"
+            git -C "$work/repo" init
+            git -C "$work/repo" switch --orphan "$FEED_BRANCH"
+            git -C "$work/repo" remote add origin "$remote"
+          fi
+
+          repo="$work/repo"
+          mkdir -p "$repo/$FEED_ROOT"
+
+          while IFS= read -r source; do
+            [ -n "$source" ] || continue
+            package_arch="$(basename "$source")"
+            target="$repo/$FEED_ROOT/$package_arch"
+
+            rm -rf "$target"
+            mkdir -p "$target"
+            cp -a "$source/." "$target/"
+          done < <(find release-feed/feed -mindepth 1 -maxdepth 1 -type d -print | sort)
+
+          cp release-feed/apk/alfis-feed.pub.pem \
+            "$repo/$FEED_ROOT/alfis-feed.pub.pem"
+
+          {
+            echo "# Alfis OpenWrt APK feed"
+            echo
+            echo "Latest Alfis release: ${TAG}"
+            echo "OpenWrt release: ${OPENWRT_VERSION}"
+            echo
+            echo "Architecture-specific feed directories:"
+            echo
+            while IFS= read -r source; do
+              [ -n "$source" ] || continue
+              package_arch="$(basename "$source")"
+              echo "- https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/${FEED_ROOT}/${package_arch}/"
+            done < <(find release-feed/feed -mindepth 1 -maxdepth 1 -type d -print | sort)
+          } > "$repo/README.md"
+
+          touch "$repo/.nojekyll"
+
+          cd "$repo"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add "$FEED_ROOT" README.md .nojekyll
+
+          if git diff --cached --quiet; then
+            echo "Feed is already up to date."
+            exit 0
+          fi
+
+          git commit -m "Publish Alfis ${TAG} APK feed"
+          git push origin "HEAD:${FEED_BRANCH}"
+
+  skip:
+    name: No new stable Alfis release
+    needs: check
+    if: needs.check.outputs.build != 'true'
+    runs-on: [self-hosted, Linux, X64]
+
+    steps:
+      - name: Mask system paths
+        shell: bash
+        run: |
+          echo "::add-mask::$HOME"
+          echo "::add-mask::$GITHUB_WORKSPACE"
+          echo "::add-mask::$RUNNER_TEMP"
+          echo "::add-mask::$(pwd)"
+
+      - name: Show status
+        shell: bash
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          echo "No new stable Alfis release needs to be built."
+          echo "Latest upstream: ${VERSION}"
